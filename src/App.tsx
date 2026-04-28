@@ -19,6 +19,31 @@ declare global {
 import { CircuitData, ComponentData, TheoryData } from './types';
 import { DATABASE } from './data';
 
+// Helper function to ensure SVG has viewBox and scales properly
+const processSVG = (svgString?: string): string => {
+  if (!svgString) return "";
+  let processed = svgString;
+  
+  // If no viewBox is found but width and height exist, try to build a viewBox
+  if (!/viewBox/i.test(processed)) {
+    const widthMatch = processed.match(/width=(?:"|')(\d+)(px)?(?:"|')/i);
+    const heightMatch = processed.match(/height=(?:"|')(\d+)(px)?(?:"|')/i);
+    
+    if (widthMatch && heightMatch) {
+      processed = processed.replace(/<svg(?:[^>]*?)\s/i, `$& viewBox="0 0 ${widthMatch[1]} ${heightMatch[1]}" `);
+    }
+  }
+
+  // Remove explicit width and height from the root svg element so it fills its container
+  processed = processed.replace(/(<svg[^>]*?)\s+width=(?:"|')[^"']+(?:"|')/ig, '$1');
+  processed = processed.replace(/(<svg[^>]*?)\s+height=(?:"|')[^"']+(?:"|')/ig, '$1');
+
+  // Add generic styles for fallback
+  processed = processed.replace(/<svg(?:[^>]*?)\s/i, '$& style="width: 100%; height: 100%;" ');
+  
+  return processed;
+};
+
 // ==========================================
 // 2. GIAO DIỆN (UI/UX) VÀ LOGIC
 // ==========================================
@@ -813,8 +838,8 @@ KHÔNG dùng markdown bọc JSON.`;
                  <div className="p-4 flex items-center justify-center bg-slate-50 relative aspect-video xl:aspect-[21/9] overflow-hidden">
                     {selectedCircuit.schematic_svg ? (
                       <div 
-                        className="w-full h-full flex items-center justify-center [&>svg]:w-full [&>svg]:h-full [&>svg]:max-h-full group-hover:scale-[1.02] transition-transform duration-300"
-                        dangerouslySetInnerHTML={{ __html: selectedCircuit.schematic_svg }}
+                        className="w-full h-full flex items-center justify-center [&>svg]:w-full [&>svg]:h-full [&>svg]:object-contain [&>svg]:!max-h-[100%] group-hover:scale-[1.02] transition-transform duration-300"
+                        dangerouslySetInnerHTML={{ __html: processSVG(selectedCircuit.schematic_svg) }}
                       />
                     ) : (
                       <img 
@@ -1070,7 +1095,7 @@ KHÔNG dùng markdown bọc JSON.`;
                        {/* Sơ đồ */}
                        <div className="bg-white rounded-xl border border-slate-200 p-6 shadow-inner flex justify-center items-center min-h-[300px] overflow-hidden">
                          {selectedCircuit.schematic_svg ? (
-                           <div className="w-full h-full min-h-[300px] flex items-center justify-center [&>svg]:w-full [&>svg]:h-full [&>svg]:max-h-[60vh]" dangerouslySetInnerHTML={{ __html: selectedCircuit.schematic_svg }} />
+                           <div className="w-full h-full min-h-[300px] flex items-center justify-center [&>svg]:w-full [&>svg]:h-full [&>svg]:max-h-[60vh] [&>svg]:object-contain" dangerouslySetInnerHTML={{ __html: processSVG(selectedCircuit.schematic_svg) }} />
                          ) : (
                            <img src={selectedCircuit.images.schematics?.easy} alt="Schematic" className="max-h-[500px] object-contain" />
                          )}
