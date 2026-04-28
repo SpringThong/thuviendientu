@@ -1,0 +1,6 @@
+{
+  "name": "MicroLingo: Circuit Explorer",
+  "description": "Nền tảng học điện tử qua dự án thực tế. Khám phá các mạch điện và mẹo thiết kế PCB bằng Altium.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
