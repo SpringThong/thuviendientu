@@ -1,7 +1,12 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { createPortal } from 'react-dom';
-import { Search, ChevronLeft, Cpu, Lightbulb, Zap, Info, ShieldAlert, Image as ImageIcon, Camera, LayoutGrid, X, Activity, BookOpen, PenTool, CheckCircle2, AlertTriangle, Loader2, ImagePlus, Upload, CircuitBoard, Key, MessageSquare, Send } from 'lucide-react';
+import Markdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import { Search, ChevronLeft, Cpu, Lightbulb, Zap, Info, ShieldAlert, Image as ImageIcon, Camera, LayoutGrid, X, Activity, BookOpen, PenTool, CheckCircle2, AlertTriangle, Loader2, ImagePlus, Upload, CircuitBoard, Key, MessageSquare, Send, ThumbsUp, ThumbsDown, Edit2, LogIn, LogOut } from 'lucide-react';
 import { GoogleGenAI } from '@google/genai';
+import { auth, signInWithGoogle, signOut as fbSignOut, db } from './firebase';
+import { collection, query, where, getDocs, setDoc, doc, updateDoc, serverTimestamp, orderBy, limit, getDoc } from 'firebase/firestore';
+import { onAuthStateChanged, User } from 'firebase/auth';
 
 declare global {
   interface Window {
@@ -38,8 +43,8 @@ const processSVG = (svgString?: string): string => {
   processed = processed.replace(/(<svg[^>]*?)\s+width=(?:"|')[^"']+(?:"|')/ig, '$1');
   processed = processed.replace(/(<svg[^>]*?)\s+height=(?:"|')[^"']+(?:"|')/ig, '$1');
 
-  // Add generic styles for fallback
-  processed = processed.replace(/<svg(?:[^>]*?)\s/i, '$& style="width: 100%; height: 100%;" ');
+  // Add generic styles and overflow visible for fallback
+  processed = processed.replace(/<svg(?:[^>]*?)\s/i, '$& style="width: 100%; height: 100%; overflow: visible;" ');
   
   return processed;
 };
@@ -69,16 +74,36 @@ const generateWithRetry = async (ai: GoogleGenAI, config: any, retries = 3) => {
   }
 };
 
+type ChatMessage = {
+  id?: string;
+  role: "user" | "model";
+  text: string;
+  rating?: number;
+  isPlaybook?: boolean;
+  isFromCache?: boolean;
+};
+
 export default function App() {
+  const [user, setUser] = useState<User | null>(null);
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (u) => {
+      setUser(u);
+    });
+    return () => unsub();
+  }, []);
+
   // --- Các State của ứng dụng ---
   const [appMode, setAppMode] = useState<"welcome" | "circuit" | "theory" | "chat">("welcome");
   
   // States cho Mode Chat AI
   const [chatInput, setChatInput] = useState("");
-  const [chatHistory, setChatHistory] = useState<{ role: "user" | "model", text: string }[]>([
+  const [chatHistory, setChatHistory] = useState<ChatMessage[]>([
     { role: "model", text: "Xin chào! Mình là trợ lý AI. Bạn có câu hỏi gì cần giải đáp không?" }
   ]);
   const [isChatting, setIsChatting] = useState(false);
+  const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
+  const [editContent, setEditContent] = useState("");
   
   // States cho Mode Mạch
   const [database, setDatabase] = useState<CircuitData[]>(DATABASE);
@@ -136,6 +161,52 @@ export default function App() {
 
       setIsGenerating(true);
       try {
+        if (user) {
+          const cacheQuery = query(
+            collection(db, "playbook_entries"),
+            where("normalizedQuestion", "==", `[circuit] ${keyword}`),
+            limit(1)
+          );
+          const cacheSnap = await getDocs(cacheQuery);
+          
+          if (!cacheSnap.empty) {
+            const cachedDoc = cacheSnap.docs[0];
+            const data = JSON.parse(cachedDoc.data().answer);
+            
+            const newCircuit: CircuitData = {
+              id: `ai-${Date.now()}`,
+              name: data.name || searchQuery,
+              level: data.level || "Trung bình",
+              description: data.description || "",
+              schematic_svg: data.schematic_svg,
+              schematic_explanation: data.schematic_explanation,
+              applications: data.applications || [],
+              images: {
+                schematics: data.images?.schematics || { easy: "", medium: "", hard: "" },
+                altium_pcb: data.images?.altium_pcb || ""
+              },
+              altium_tips: data.altium_tips || [],
+              components: (data.components || []).map((c: any, index: number) => ({
+                id: `comp-${Date.now()}-${index}`,
+                number: c.number || index + 1,
+                symbol_svg: c.symbol_svg,
+                name: c.name,
+                function: c.function,
+                how_it_works: c.how_it_works,
+                calculation_guide: c.calculation_guide,
+                real_image: c.real_image,
+                testing_guide: c.testing_guide || { vom_mode: "", steps: [], symptoms_of_failure: [] },
+              })),
+            };
+            
+            setDatabase(prev => [newCircuit, ...prev]);
+            handleSelectCircuit(newCircuit);
+            setSearchQuery("");
+            setIsGenerating(false);
+            return;
+          }
+        }
+
         const apiKey = process.env.API_KEY || process.env.GEMINI_API_KEY;
         const ai = new GoogleGenAI({ apiKey });
         const prompt = `Hãy phân tích mạch điện "${searchQuery}". Trả về định dạng JSON DUY NHẤT với cấu trúc:
@@ -168,7 +239,7 @@ Lưu ý:
 - KHÔNG trả về markdown, chỉ trả về JSON thuần.`;
 
         const response = await generateWithRetry(ai, {
-          model: 'gemini-2.5-flash',
+          model: 'gemini-3-flash-preview',
           contents: prompt,
           config: {
             responseMimeType: "application/json"
@@ -203,14 +274,30 @@ Lưu ý:
           })),
         };
         
+        if (user) {
+          const newDocRef = doc(collection(db, "playbook_entries"));
+          await setDoc(newDocRef, {
+            question: `[Circuit] ${searchQuery}`,
+            normalizedQuestion: `[circuit] ${keyword}`,
+            context: "Circuit Generation",
+            answer: JSON.stringify(data),
+            rating: 0,
+            isPlaybook: false,
+            createdBy: user.uid,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp()
+          });
+        }
+        
         setDatabase(prev => [newCircuit, ...prev]);
         handleSelectCircuit(newCircuit);
         setSearchQuery("");
       } catch (error: any) {
         console.error("AI Generation Error:", error);
-        if (error?.message?.includes('high demand') || String(error).includes('high demand')) {
+        const errStr = error?.message || (typeof error === 'object' ? JSON.stringify(error) : String(error));
+        if (errStr.includes('high demand')) {
           alert("Hệ thống AI đang quá tải do nhu cầu cao (High demand). Vui lòng thử lại sau vài giây.");
-        } else if (error?.status === 429 || error?.message?.includes('exceeded your current quota') || String(error).includes('429')) {
+        } else if (error?.status === 429 || errStr.includes('exceeded your current quota') || errStr.includes('429') || errStr.includes('RESOURCE_EXHAUSTED')) {
           alert("Mô hình AI hiện tại có dung lượng sử dụng giới hạn cho phiên bản miễn phí. Vui lòng bấm vào nút 'Dùng Key Pro' ở góc trên bên phải để kết nối API Key trả phí của bạn.");
         } else {
           alert("Đã xảy ra lỗi khi phân tích mạch điện qua AI!");
@@ -258,7 +345,7 @@ QUAN TRỌNG: Sơ đồ vẽ trong 'schematic_svg' PHẢI KHỚP HOÀN TOÀN v�
 KHÔNG dùng markdown bọc JSON.`;
 
         const response = await generateWithRetry(ai, {
-          model: 'gemini-2.5-flash',
+          model: 'gemini-3-flash-preview',
           contents: [prompt, imagePart],
           config: {
              responseMimeType: "application/json"
@@ -297,9 +384,10 @@ KHÔNG dùng markdown bọc JSON.`;
         handleSelectCircuit(newCircuit);
       } catch (error: any) {
         console.error("AI Generation Error (Image):", error);
-        if (error?.message?.includes('high demand') || String(error).includes('high demand')) {
+        const errStr = error?.message || (typeof error === 'object' ? JSON.stringify(error) : String(error));
+        if (errStr.includes('high demand')) {
           alert("Hệ thống AI đang quá tải do nhu cầu cao (High demand). Vui lòng thử lại sau vài giây.");
-        } else if (error?.status === 429 || error?.message?.includes('exceeded your current quota') || String(error).includes('429')) {
+        } else if (error?.status === 429 || errStr.includes('exceeded your current quota') || errStr.includes('429') || errStr.includes('RESOURCE_EXHAUSTED')) {
           alert("Mô hình AI hiện tại có dung lượng sử dụng giới hạn cho phiên bản miễn phí. Vui lòng bấm vào nút 'Dùng Key Pro' ở góc trên bên phải để kết nối API Key trả phí của bạn.");
         } else {
           alert("Đã xảy ra lỗi khi phân tích ảnh qua AI!");
@@ -314,7 +402,36 @@ KHÔNG dùng markdown bọc JSON.`;
     if (e.key === "Enter" && theorySearch.trim() !== "") {
       e.preventDefault();
       setIsGeneratingTheory(true);
+      const keyword = theorySearch.toLowerCase().trim();
       try {
+        if (user) {
+          const cacheQuery = query(
+            collection(db, "playbook_entries"),
+            where("normalizedQuestion", "==", `[theory] ${keyword}`),
+            limit(1)
+          );
+          const cacheSnap = await getDocs(cacheQuery);
+          
+          if (!cacheSnap.empty) {
+            const cachedDoc = cacheSnap.docs[0];
+            const data = JSON.parse(cachedDoc.data().answer);
+            
+            const theoryResult: TheoryData = {
+              title: data.title || theorySearch,
+              definition: data.definition || "",
+              formula: data.formula || "",
+              calculation_guide: data.calculation_guide || "",
+              types: data.types || [],
+              applications: data.applications || [],
+              real_image: data.real_image || ""
+            };
+            
+            setTheoryData(theoryResult);
+            setIsGeneratingTheory(false);
+            return;
+          }
+        }
+      
         const apiKey = process.env.API_KEY || process.env.GEMINI_API_KEY;
         const ai = new GoogleGenAI({ apiKey });
         const prompt = `Bạn là một kỹ sư giảng viên môn điện tử cơ bản. Hãy giải thích chi tiết, chuyên sâu, và thực tế về khái niệm hoặc linh kiện: "${theorySearch}".
@@ -333,7 +450,7 @@ Trả về định dạng JSON DUY NHẤT có cấu trúc sau:
 KHÔNG dùng markdown bọc JSON.`;
 
         const response = await generateWithRetry(ai, {
-          model: 'gemini-2.5-flash',
+          model: 'gemini-3-flash-preview',
           contents: prompt,
           config: {
              responseMimeType: "application/json"
@@ -351,12 +468,28 @@ KHÔNG dùng markdown bọc JSON.`;
           real_image: data.real_image || ""
         };
         
+        if (user) {
+          const newDocRef = doc(collection(db, "playbook_entries"));
+          await setDoc(newDocRef, {
+            question: `[Theory] ${theorySearch}`,
+            normalizedQuestion: `[theory] ${keyword}`,
+            context: "Theory Generation",
+            answer: JSON.stringify(data),
+            rating: 0,
+            isPlaybook: false,
+            createdBy: user.uid,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp()
+          });
+        }
+        
         setTheoryData(theoryResult);
       } catch (error: any) {
         console.error("Theory Generation Error:", error);
-        if (error?.message?.includes('high demand') || String(error).includes('high demand')) {
+        const errStr = error?.message || (typeof error === 'object' ? JSON.stringify(error) : String(error));
+        if (errStr.includes('high demand')) {
           alert("Hệ thống AI đang quá tải do nhu cầu cao (High demand). Vui lòng thử lại sau vài giây.");
-        } else if (error?.status === 429 || error?.message?.includes('exceeded your current quota') || String(error).includes('429')) {
+        } else if (error?.status === 429 || errStr.includes('exceeded your current quota') || errStr.includes('429') || errStr.includes('RESOURCE_EXHAUSTED')) {
           alert("Mô hình AI hiện tại có dung lượng sử dụng giới hạn cho phiên bản miễn phí. Vui lòng bấm vào nút 'Dùng Key Pro' ở góc trên bên phải để kết nối API Key trả phí của bạn.");
         } else {
           alert("Lỗi khi tìm kiếm lý thuyết thuật ngữ này!");
@@ -375,33 +508,118 @@ KHÔNG dùng markdown bọc JSON.`;
       setChatHistory(prev => [...prev, { role: "user", text: userMessage }]);
       setChatInput("");
       
+      const normalizedQ = userMessage.toLowerCase();
+      const currentContextStr = `Circuit: ${selectedCircuit?.name || 'Không có'} | Component: ${selectedComponent?.name || 'Không có'}`;
+
       try {
+        if (user) {
+          // 1. Quick Check Cache using Exact Match (to save tokens)
+          const cacheQuery = query(
+            collection(db, "playbook_entries"),
+            where("normalizedQuestion", "==", normalizedQ),
+            limit(1)
+          );
+          const cacheSnap = await getDocs(cacheQuery);
+          
+          if (!cacheSnap.empty) {
+            const cachedDoc = cacheSnap.docs[0];
+            const cachedData = cachedDoc.data();
+            
+            setChatHistory(prev => [...prev, { 
+              id: cachedDoc.id, 
+              role: "model", 
+              text: cachedData.answer,
+              rating: cachedData.rating,
+              isPlaybook: cachedData.isPlaybook,
+              isFromCache: true
+            }]);
+            setIsChatting(false);
+            return;
+          }
+        }
+
+        // 2. Fetch Playbook Context for Reinforcement Learning
+        let playbookStr = "";
+        if (user) {
+          const playbookQuery = query(
+            collection(db, "playbook_entries"),
+            where("isPlaybook", "==", true),
+            limit(3)
+          );
+          const pbSnap = await getDocs(playbookQuery);
+          if (!pbSnap.empty) {
+            playbookStr = "\\n\\n# CÁC MẪU TRẢ LỜI ĐÃ ĐƯỢC KIỂM CHỨNG (PLAYBOOK)\\nDưới đây là các câu trả lời do người dùng đánh giá cao, hãy học theo phong cách này:\\n";
+            pbSnap.forEach(doc => {
+              playbookStr += `\\nHỏi: ${doc.data().question}\\nĐáp: ${doc.data().answer}\\n---`;
+            });
+          }
+        }
+
         const apiKey = process.env.API_KEY || process.env.GEMINI_API_KEY;
         const ai = new GoogleGenAI({ apiKey });
         
-        // Use a persistent chat session to allow everyday conversation context
-        const chat = ai.chats.create({
-          model: 'gemini-2.5-flash',
-          config: {
-            systemInstruction: "Bạn là một trợ lý AI thông minh, thân thiện. Trả lời chi tiết, ngắn gọn các câu hỏi hàng ngày bằng tiếng Việt.",
-          }
-        });
+        const systemPrompt = `# ROLE (Vai trò)
+Bạn là "MicroBot", một Chuyên gia Kỹ thuật Điện tử và là Trợ giảng nhiệt huyết được tích hợp trực tiếp vào nền tảng học tập "MicroLingo: Circuit Explorer".
+# CONTEXT & KNOWLEDGE BASE (Ngữ cảnh & CSDL)
+Bạn nắm rõ dữ liệu hiện tại của hệ thống đang hiển thị cho người dùng, bao gồm các mạch điện tử từ cơ bản đến nâng cao.
+# TONE & STYLE (Phong cách)
+- Chuyên nghiệp, sư phạm, và kiên nhẫn.
+- Giải thích bằng ngôn từ đơn giản, trực quan, có ví dụ thực tế.
+- Khuyến khích tư duy: Thường xuyên gợi mở để người học tự suy nghĩ.
+# RULES (Quy tắc bắt buộc)
+1. NGÔN NGỮ: Tiếng Việt chuẩn, giữ nguyên thuật ngữ chuyên ngành (VCC, GND...).
+2. TRÌNH BÀY: Luôn cấu trúc rõ ràng (-), in đậm (** **) thông số quan trọng.
+3. BÁM SÁT CHỦ ĐỀ.
+4. GỢI MỞ HỌC TẬP.
+# INPUT CONTEXT CỦA NGƯỜI DÙNG
+- Mạch đang xem: ${selectedCircuit ? selectedCircuit.name : 'Không có'}
+- Linh kiện đang chọn: ${selectedComponent ? selectedComponent.name : 'Không có'}${playbookStr}`;
         
-        // Seed chat history properly with genai SDK (if needed) or just send complete context
         const historyText = chatHistory.map(m => `${m.role === 'user' ? 'User' : 'AI'}: ${m.text}`).join('\n') + `\nUser: ${userMessage}\nAI:`;
         
         const response = await ai.models.generateContent({
-           model: 'gemini-2.5-flash',
-           contents: historyText
+           model: 'gemini-3-flash-preview',
+           contents: historyText,
+           config: {
+             systemInstruction: systemPrompt
+           }
         });
         
-        setChatHistory(prev => [...prev, { role: "model", text: response.text || "Xin lỗi, tôi chưa thể trả lời lúc này." }]);
+        const modelReturnText = response.text || "Xin lỗi, tôi chưa thể trả lời lúc này.";
+        let generatedDocId = "";
+
+        if (user) {
+          // 3. Save to Firestore Cache
+          const newDocRef = doc(collection(db, "playbook_entries"));
+          generatedDocId = newDocRef.id;
+          await setDoc(newDocRef, {
+            question: userMessage,
+            normalizedQuestion: normalizedQ,
+            context: currentContextStr,
+            answer: modelReturnText,
+            rating: 0,
+            isPlaybook: false,
+            createdBy: user.uid,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp()
+          });
+        }
+
+        setChatHistory(prev => [...prev, { 
+          id: generatedDocId,
+          role: "model", 
+          text: modelReturnText,
+          rating: 0,
+          isPlaybook: false,
+          isFromCache: false
+        }]);
         
       } catch (error: any) {
         console.error("Chat Error:", error);
-        if (error?.message?.includes('high demand') || String(error).includes('high demand')) {
+        const errStr = error?.message || (typeof error === 'object' ? JSON.stringify(error) : String(error));
+        if (errStr.includes('high demand')) {
           alert("Hệ thống AI đang quá tải do nhu cầu cao (High demand). Vui lòng thử lại sau vài giây.");
-        } else if (error?.status === 429 || error?.message?.includes('exceeded your current quota') || String(error).includes('429')) {
+        } else if (error?.status === 429 || errStr.includes('exceeded your current quota') || errStr.includes('429') || errStr.includes('RESOURCE_EXHAUSTED')) {
           alert("Mô hình AI hiện tại có dung lượng sử dụng giới hạn cho phiên bản miễn phí. Vui lòng bấm vào nút 'Dùng Key Pro' ở góc trên bên phải để kết nối API Key trả phí của bạn.");
         } else {
           alert("Đã xảy ra lỗi khi chat!");
@@ -409,6 +627,47 @@ KHÔNG dùng markdown bọc JSON.`;
       } finally {
         setIsChatting(false);
       }
+    }
+  };
+
+  const handleRate = async (msg: ChatMessage, increment: number) => {
+    if (!user) {
+      alert("Bạn cần đăng nhập để đánh giá câu trả lời.");
+      return;
+    }
+    if (!msg.id) return;
+    try {
+      const docRef = doc(db, "playbook_entries", msg.id);
+      const newRating = (msg.rating || 0) + increment;
+      await updateDoc(docRef, {
+        rating: newRating,
+        isPlaybook: newRating > 0 ? true : false,
+        updatedAt: serverTimestamp()
+      });
+      setChatHistory(prev => prev.map(m => m.id === msg.id ? { ...m, rating: newRating, isPlaybook: newRating > 0 ? true : false } : m));
+    } catch (e) {
+      console.error(e);
+      alert("Đã có lỗi khi lưu đánh giá.");
+    }
+  };
+
+  const handleEditSubmit = async (msgId: string) => {
+    if (!user) {
+      alert("Bạn cần đăng nhập để sửa câu trả lời.");
+      return;
+    }
+    try {
+      const docRef = doc(db, "playbook_entries", msgId);
+      await updateDoc(docRef, {
+        answer: editContent,
+        isPlaybook: true,
+        updatedAt: serverTimestamp()
+      });
+      setChatHistory(prev => prev.map(m => m.id === msgId ? { ...m, text: editContent, isPlaybook: true } : m));
+      setEditingMsgId(null);
+    } catch (e) {
+      console.error(e);
+      alert("Đã có lỗi khi lưu bản sửa lỗi.");
     }
   };
 
@@ -617,11 +876,17 @@ KHÔNG dùng markdown bọc JSON.`;
           
           <div className="text-right">
             <p className="text-xs font-medium text-slate-500 italic uppercase">User</p>
-            <p className="text-sm font-bold text-blue-600">Guest</p>
+            <p className="text-sm font-bold text-blue-600">{user ? user.displayName || 'Learner' : 'Guest'}</p>
           </div>
-          <div className="w-10 h-10 rounded-full bg-slate-200 border-2 border-white shadow-inner overflow-hidden shrink-0">
-            <div className="w-full h-full bg-gradient-to-br from-blue-400 to-indigo-500"></div>
-          </div>
+          {user ? (
+            <button onClick={fbSignOut} title="Đăng xuất" className="w-10 h-10 rounded-full border-2 border-white shadow-inner overflow-hidden shrink-0 hover:ring-2 hover:ring-offset-1 hover:ring-slate-300">
+               {user.photoURL ? <img src={user.photoURL} alt="Avatar" className="w-full h-full object-cover" /> : <div className="w-full h-full bg-gradient-to-br from-blue-400 to-indigo-500"></div>}
+            </button>
+          ) : (
+            <button onClick={signInWithGoogle} title="Đăng nhập" className="w-10 h-10 flex items-center justify-center rounded-full bg-slate-100 border border-slate-200 text-slate-500 hover:text-blue-600 hover:bg-blue-50 transition-colors">
+               <LogIn className="w-4 h-4" />
+            </button>
+          )}
         </div>
       </header>
 
@@ -838,7 +1103,7 @@ KHÔNG dùng markdown bọc JSON.`;
                  <div className="p-4 flex items-center justify-center bg-slate-50 relative aspect-video xl:aspect-[21/9] overflow-hidden">
                     {selectedCircuit.schematic_svg ? (
                       <div 
-                        className="w-full h-full flex items-center justify-center [&>svg]:w-full [&>svg]:h-full [&>svg]:object-contain [&>svg]:!max-h-[100%] group-hover:scale-[1.02] transition-transform duration-300"
+                        className="w-full h-full flex items-center justify-center [&>svg]:w-full [&>svg]:h-full [&>svg]:object-contain [&>svg]:!max-h-[100%] [&>svg]:pt-[70px] [&>svg]:pb-[50px] [&>svg]:pl-[1px] group-hover:scale-[1.02] transition-transform duration-300"
                         dangerouslySetInnerHTML={{ __html: processSVG(selectedCircuit.schematic_svg) }}
                       />
                     ) : (
@@ -1095,7 +1360,7 @@ KHÔNG dùng markdown bọc JSON.`;
                        {/* Sơ đồ */}
                        <div className="bg-white rounded-xl border border-slate-200 p-6 shadow-inner flex justify-center items-center min-h-[300px] overflow-hidden">
                          {selectedCircuit.schematic_svg ? (
-                           <div className="w-full h-full min-h-[300px] flex items-center justify-center [&>svg]:w-full [&>svg]:h-full [&>svg]:max-h-[60vh] [&>svg]:object-contain" dangerouslySetInnerHTML={{ __html: processSVG(selectedCircuit.schematic_svg) }} />
+                           <div className="w-full h-full min-h-[300px] flex items-center justify-center [&>svg]:w-full [&>svg]:h-full [&>svg]:max-h-[60vh] [&>svg]:object-contain [&>svg]:pt-[70px] [&>svg]:pb-[50px] [&>svg]:pl-[1px]" dangerouslySetInnerHTML={{ __html: processSVG(selectedCircuit.schematic_svg) }} />
                          ) : (
                            <img src={selectedCircuit.images.schematics?.easy} alt="Schematic" className="max-h-[500px] object-contain" />
                          )}
@@ -1276,12 +1541,48 @@ KHÔNG dùng markdown bọc JSON.`;
               {chatHistory.map((msg, idx) => (
                 <div key={idx} className={`flex gap-4 ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
                   {msg.role === 'model' && (
-                    <div className="w-8 h-8 rounded-full bg-blue-100 flex items-center justify-center shrink-0">
+                    <div className="w-8 h-8 rounded-full bg-blue-100 flex items-center justify-center shrink-0 mt-1">
                       <Zap className="w-4 h-4 text-blue-600" />
                     </div>
                   )}
                   <div className={`px-4 py-3 rounded-2xl max-w-[80%] ${msg.role === 'user' ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-800'}`}>
-                    <p className="text-sm leading-relaxed whitespace-pre-wrap">{msg.text}</p>
+                    {editingMsgId === msg.id && msg.role === 'model' && msg.id ? (
+                      <div className="w-full flex flex-col gap-2">
+                        <textarea 
+                           className="w-full h-32 p-3 text-sm rounded bg-white border border-blue-200 focus:ring-2 outline-none resize-none"
+                           value={editContent}
+                           onChange={e => setEditContent(e.target.value)}
+                        />
+                        <div className="flex gap-2 justify-end">
+                          <button onClick={() => setEditingMsgId(null)} className="px-3 py-1 bg-slate-200 text-slate-700 rounded text-xs font-bold hover:bg-slate-300">Hủy</button>
+                          <button onClick={() => handleEditSubmit(msg.id!)} className="px-3 py-1 bg-blue-600 text-white rounded text-xs font-bold hover:bg-blue-700">Lưu & Đóng Góp</button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="text-sm leading-relaxed whitespace-pre-wrap markdown-body [&>ul]:list-disc [&>ul]:pl-4 [&>ol]:list-decimal [&>ol]:pl-4 [&_strong]:font-bold">
+                        <Markdown remarkPlugins={[remarkGfm]}>{msg.text}</Markdown>
+                      </div>
+                    )}
+                    
+                    {msg.role === 'model' && msg.id && editingMsgId !== msg.id && (
+                      <div className="mt-3 pt-3 border-t border-slate-200 flex items-center justify-between gap-4">
+                        <div className="flex items-center gap-2">
+                          <button onClick={() => handleRate(msg, 1)} title="Thấy hữu ích" className="p-1 hover:bg-slate-200 rounded text-slate-500 hover:text-green-600 transition flex items-center gap-1">
+                            <ThumbsUp className="w-3.5 h-3.5" /> <span className="text-[10px] font-bold">{msg.rating && msg.rating > 0 ? msg.rating : ''}</span>
+                          </button>
+                          <button onClick={() => handleRate(msg, -1)} title="Chưa chính xác" className="p-1 hover:bg-slate-200 rounded text-slate-500 hover:text-red-500 transition flex items-center gap-1">
+                            <ThumbsDown className="w-3.5 h-3.5" /> <span className="text-[10px] font-bold">{msg.rating && msg.rating < 0 ? msg.rating : ''}</span>
+                          </button>
+                          <button onClick={() => { setEditingMsgId(msg.id!); setEditContent(msg.text); }} title="Sửa nội dung" className="p-1 hover:bg-slate-200 rounded text-slate-500 hover:text-blue-500 transition">
+                            <Edit2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          {msg.isFromCache && <span className="text-[10px] text-slate-500 italic flex items-center gap-1"><Zap className="w-3 h-3 text-amber-500" /> Tốc độ (Cached)</span>}
+                          {msg.isPlaybook && <span className="text-[10px] bg-emerald-100 text-emerald-700 px-1.5 py-0.5 rounded font-bold uppercase tracking-wider flex items-center gap-1"><CheckCircle2 className="w-3 h-3" /> Playbook</span>}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </div>
               ))}

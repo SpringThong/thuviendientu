@@ -1,0 +1,54 @@
+{
+  "entities": {
+    "AIResponse": {
+      "title": "AI Response Cache & Playbook",
+      "description": "Stores questions and their answers to save tokens, and acts as a playbook for reinforcement learning.",
+      "type": "object",
+      "properties": {
+        "question": {
+          "type": "string",
+          "description": "The exact question asked by the user."
+        },
+        "normalizedQuestion": {
+          "type": "string",
+          "description": "Lowercase and trimmed version of the question for exact match lookup."
+        },
+        "context": {
+          "type": "string",
+          "description": "The current circuit and component context."
+        },
+        "answer": {
+          "type": "string",
+          "description": "The AI provided answer or user-edited best answer."
+        },
+        "rating": {
+          "type": "number",
+          "description": "Accumulated rating for this answer (e.g., thumb ups - thumb downs)."
+        },
+        "isPlaybook": {
+          "type": "boolean",
+          "description": "Whether this entry is considered a verified playbook entry for future in-context learning."
+        },
+        "createdBy": {
+          "type": "string",
+          "description": "UID of the user who first asked or edited."
+        },
+        "createdAt": {
+          "type": "timestamp"
+        },
+        "updatedAt": {
+          "type": "timestamp"
+        }
+      },
+      "required": ["question", "normalizedQuestion", "context", "answer", "rating", "isPlaybook", "createdBy", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "playbook_entries/{entryId}": {
+      "schema": {
+        "$ref": "#/entities/AIResponse"
+      },
+      "description": "Collection storing cached AI queries and playbook entries."
+    }
+  }
+}

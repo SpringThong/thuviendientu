@@ -1,0 +1,76 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidAIResponse(data) {
+      return data.keys().hasAll(['question', 'normalizedQuestion', 'context', 'answer', 'rating', 'isPlaybook', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().size() == 9
+        && data.question is string && data.question.size() > 0 && data.question.size() <= 1000
+        && data.normalizedQuestion is string && data.normalizedQuestion.size() <= 1000
+        && data.context is string && data.context.size() <= 500
+        && data.answer is string && data.answer.size() <= 20000
+        && data.rating is number
+        && data.isPlaybook is bool
+        && data.createdBy is string && data.createdBy.size() > 0 && data.createdBy.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAIResponseUpdate(data) {
+      return data.question is string && data.question.size() > 0 && data.question.size() <= 1000
+        && data.normalizedQuestion is string && data.normalizedQuestion.size() <= 1000
+        && data.context is string && data.context.size() <= 500
+        && data.answer is string && data.answer.size() <= 20000
+        && data.rating is number
+        && data.isPlaybook is bool
+        && data.createdBy is string && data.createdBy.size() > 0 && data.createdBy.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+
+    match /playbook_entries/{entryId} {
+      // Anyone signed in can read the playbook cache
+      allow read: if isSignedIn();
+
+      // Creating a new playbook entry/cache
+      allow create: if isSignedIn()
+        && isValidId(entryId)
+        && isValidAIResponse(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      // Anyone can update it (e.g. rate or improve answer)
+      allow update: if isSignedIn()
+        && isValidId(entryId)
+        && isValidAIResponseUpdate(incoming())
+        && incoming().createdBy == existing().createdBy // Immutable
+        && incoming().createdAt == existing().createdAt // Immutable
+        && incoming().updatedAt == request.time
+        && (
+          // We allow rating, answer, and isPlaybook updates
+          incoming().diff(existing()).affectedKeys().hasOnly(['answer', 'rating', 'isPlaybook', 'updatedAt'])
+        );
+    }
+  }
+}
